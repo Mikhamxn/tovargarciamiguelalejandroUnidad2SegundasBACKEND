@@ -24,41 +24,71 @@ var jwtMinutes = Environment.GetEnvironmentVariable("JWT__EXPIREMINUTES");
 var DefaultConnection = Environment.GetEnvironmentVariable("DefaultConnection");
 // Configuracion de JWT
 
-builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJwtBearer(options =>
-{
-    options.TokenValidationParameters = new TokenValidationParameters
-    {
-        ValidateIssuer = true,
-        ValidateAudience = true,
-        ValidateLifetime = true,
-        ValidateIssuerSigningKey = true,
-        ValidIssuer = jwtIssuer,
-        ValidAudience = jwtAudience,
-        IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtKey)),
-    };
+builder.Services
+  .AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+  .AddJwtBearer(options =>
+  {
+      options.TokenValidationParameters = new TokenValidationParameters
+      {
+          ValidateIssuer = true,
+          ValidateAudience = true,
+          ValidateLifetime = true,
+          ValidateIssuerSigningKey = true,
+          ValidIssuer = jwtIssuer,
+          ValidAudience = jwtAudience,
+          IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtKey ?? "")),
+          ClockSkew = TimeSpan.FromSeconds(30)
+      };
 
-    options.Events = new JwtBearerEvents
-    {
-        OnMessageReceived = ctx => {
-            if (string.IsNullOrEmpty(ctx.Token) &&
-                ctx.Request.Cookies.TryGetValue("access_token", out var t))
-                ctx.Token = t;
-            return Task.CompletedTask;
-        },
-        OnTokenValidated = async ctx =>
-        {
-            var db = ctx.HttpContext.RequestServices.GetRequiredService<DBContext>();
-            var jti = ctx.Principal.FindFirst(JwtRegisteredClaimNames.Jti)?.Value;
+      options.Events = new JwtBearerEvents
+      {
+          // 1) Toma el token desde la cookie
+          OnMessageReceived = ctx =>
+          {
+              if (string.IsNullOrWhiteSpace(ctx.Token) &&
+                  ctx.Request.Cookies.TryGetValue("access_token", out var t))
+              {
+                  ctx.Token = t;
+              }
+              return Task.CompletedTask;
+          },
 
-            // ¿está revocado o expirado?
-            var invalid = await db.UsuarioSesion.AnyAsync(s =>
-                s.strJti == jti && (s.bitRevoked || s.datExpiracion <= DateTime.UtcNow));
+          // 2) Si falla la validación, loguea el motivo
+          OnAuthenticationFailed = ctx =>
+          {
+              var logger = ctx.HttpContext.RequestServices.GetRequiredService<ILoggerFactory>()
+                                .CreateLogger("JwtAuth");
+              logger.LogError(ctx.Exception, "JWT authentication failed");
+              return Task.CompletedTask;
+          },
 
-            if (invalid)
-                ctx.Fail("Token revocado o expirado en servidor");
-        }
-    };
-});
+          // 3) Incluye detalle en el challenge (visible en Network headers)
+          OnChallenge = ctx =>
+          {
+              if (!ctx.Handled)
+              {
+                  var err = ctx.Error ?? "invalid_token";
+                  var desc = ctx.ErrorDescription ?? "authentication failed";
+                  ctx.Response.Headers.Append("WWW-Authenticate", $"Bearer error=\"{err}\", error_description=\"{desc}\"");
+              }
+              return Task.CompletedTask;
+          },
+
+          // 4) Validación de revocación en DB (tu lógica)
+          OnTokenValidated = async ctx =>
+          {
+              var db = ctx.HttpContext.RequestServices.GetRequiredService<DBContext>();
+              var jti = ctx.Principal.FindFirst(JwtRegisteredClaimNames.Jti)?.Value;
+
+              var invalid = !string.IsNullOrEmpty(jti) && await db.UsuarioSesion.AnyAsync(s =>
+                  s.strJti == jti && (s.bitRevoked || s.datExpiracion <= DateTime.UtcNow));
+
+              if (invalid)
+                  ctx.Fail("token_revoked_or_expired_in_server");
+          }
+      };
+  });
+
 
 builder.Services.AddAuthorization();
 
@@ -78,7 +108,7 @@ builder.Services.AddCors(options =>
 {
     options.AddPolicy("PermitirFrontend", builder =>
     {
-        builder.WithOrigins("http://localhost:5173", "http://mikhamxn.somee.com", "https://www.gridstudio.app", "https://gridstudio.app")
+        builder.WithOrigins("http://localhost:5173", "http://mikhamxn.somee.com")
                .AllowAnyHeader()
                .AllowAnyMethod()
                .AllowCredentials();
@@ -89,8 +119,10 @@ builder.Services.AddAntiforgery(o => {
     o.Cookie.Name = "XSRF-TOKEN";
     o.HeaderName = "X-XSRF-TOKEN";
     o.Cookie.SameSite = SameSiteMode.None;
-    o.Cookie.SecurePolicy = CookieSecurePolicy.Always;
+    // En vez de Always, que sea según la petición (permite HTTP en Somee)
+    o.Cookie.SecurePolicy = CookieSecurePolicy.SameAsRequest;
 });
+
 
 
 
@@ -126,12 +158,14 @@ app.Use(async (ctx, next) => {
     ctx.Response.Cookies.Append("XSRF-TOKEN", tokens.RequestToken!, new CookieOptions
     {
         HttpOnly = false,
-        Secure = true,
+        // Aquí también cambiamos a SameAsRequest para que funcione en HTTP y HTTPS
+        Secure = ctx.Request.IsHttps,
         SameSite = SameSiteMode.None,
         Path = "/"
     });
     await next();
 });
+
 
 app.MapControllers();
 app.Run();

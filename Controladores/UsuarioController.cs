@@ -268,8 +268,7 @@ namespace BackendTorneosS.Controladores
         {
             return await _context.Usuarios.ToListAsync();
         }
-
-        [Authorize(Roles = "administrador")]
+        [Authorize(Roles = "admin")]
         [HttpGet("{id}")]
         public async Task<ActionResult<Usuarios>> GetUsuario(int id)
         {
